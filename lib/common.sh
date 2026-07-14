@@ -55,6 +55,8 @@ export DOCKET NOTEBOOK WHITEBOARD WORKTREES PROJECT DOTLAB
 : "${IDLE_MIN:=1800}"
 : "${IDLE_MAX:=3600}"
 : "${DEFAULT_BRANCH:=main}"
+# Which agent CLI drives this instance (claude|cursor). See config.env.example.
+: "${LAB_ENGINE:=claude}"
 # Command that installs the TARGET repo's dependencies (for code-stage worktrees).
 # Empty = infer from the lockfile (yarn/pnpm/npm). See bin/wt warm.
 : "${PROJECT_SETUP_CMD:=}"
