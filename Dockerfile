@@ -21,23 +21,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && chmod +x /usr/local/bin/cloudflared \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Yarn 4 (corepack) + the Claude Code CLI.
+# Yarn 4 (corepack) + the Claude Code CLI (engine `claude`; installed globally,
+# so it is on PATH for every user). Cursor (engine `cursor`) is added below.
 RUN corepack enable && npm install -g @anthropic-ai/claude-code
 
 # A user matching the host UID/GID so bind-mounted files stay writable.
 RUN if ! getent group "${LAB_GID}" >/dev/null; then groupadd -g "${LAB_GID}" labgrp; fi \
  && useradd -m -u "${LAB_UID}" -g "${LAB_GID}" -s /bin/bash lab
+ENV HOME=/home/lab
+
+# The Cursor CLI (engine `cursor`). The installer drops a versioned bundle under
+# ~/.local and symlinks `cursor-agent` into ~/.local/bin, so install it AS the lab
+# user (into /home/lab) and put that dir on PATH. Login state lives in ~/.cursor
+# (a mounted volume, like ~/.claude); CURSOR_API_KEY works for non-interactive auth.
+RUN gosu lab bash -c 'curl https://cursor.com/install -fsS | bash'
+ENV PATH=/home/lab/.local/bin:$PATH
 
 # Entrypoint runs as root: fix ownership of the (root-owned) named-volume mount
 # points, then drop to the lab user. `docker exec` calls pass `-u lab` directly.
 RUN printf '%s\n' \
   '#!/bin/bash' \
   'set -e' \
-  'for d in /home/lab/.claude /lab/node_modules; do mkdir -p "$d" 2>/dev/null || true; chown lab "$d" 2>/dev/null || true; done' \
+  'for d in /home/lab/.claude /home/lab/.cursor /lab/node_modules; do mkdir -p "$d" 2>/dev/null || true; chown lab "$d" 2>/dev/null || true; done' \
   'exec gosu lab "$@"' \
   > /usr/local/bin/lab-entrypoint && chmod +x /usr/local/bin/lab-entrypoint
 
-ENV HOME=/home/lab
 ENV LAB_CONTAINER=1
 WORKDIR /lab
 ENTRYPOINT ["/usr/local/bin/lab-entrypoint"]

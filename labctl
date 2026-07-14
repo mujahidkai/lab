@@ -38,12 +38,13 @@ _hash="$(printf %s "$INSTANCE_PATH" | shasum 2>/dev/null | head -c 8)"
 CKID="${_base:-lab}-${_hash:-0}"
 NM_VOL="lab-${CKID}-node_modules"
 CLAUDE_VOL="lab-${CKID}-claude"
+CURSOR_VOL="lab-${CKID}-cursor"
 
 # Per-instance identity (set by _use_instance from the subcommand's arg).
 INSTANCE=""; NAME=""; STATE_DIR=""
 
 # Config keys labctl will seed into config.env from the environment (if set).
-CONFIG_KEYS="REPO_SLUG DEFAULT_BRANCH LAB_GH_USER LAB_GH_TOKEN LAB_GH_EMAIL DASH_HOST DASH_PORT GATE_MODE TUNNEL CF_TUNNEL_NAME"
+CONFIG_KEYS="REPO_SLUG DEFAULT_BRANCH LAB_ENGINE LAB_GH_USER LAB_GH_TOKEN LAB_GH_EMAIL DASH_HOST DASH_PORT GATE_MODE TUNNEL CF_TUNNEL_NAME"
 
 # _use_instance NAME — resolve the container name + host state dir for an instance.
 # Container name is per-instance so repoA and repoB are different containers.
@@ -68,6 +69,14 @@ _dexec() { docker exec -u lab -e HOME=/home/lab -w /lab "$@"; }
 _port() {
   local p; p="$(grep -E '^DASH_PORT=' "$STATE_DIR/config.env" 2>/dev/null | tail -1 | cut -d= -f2 | tr -cd '0-9')"
   printf '%s' "${p:-8787}"
+}
+
+# Which engine drives this instance (claude|cursor), read fresh from its
+# config.env. Mirrors lib/common.sh's LAB_ENGINE default so the host-side labctl
+# and the in-container tools agree on the engine.
+_engine() {
+  local e; e="$(grep -E '^LAB_ENGINE=' "$STATE_DIR/config.env" 2>/dev/null | tail -1 | cut -d= -f2 | tr -cd 'a-z')"
+  printf '%s' "${e:-claude}"
 }
 
 # Print the DASH_PORT of every OTHER instance's config.env (one per line).
@@ -161,10 +170,12 @@ _ensure_up() {
       -v "$INSTANCE_PATH":/lab \
       -v "$NM_VOL":/lab/node_modules \
       -v "$CLAUDE_VOL":/home/lab/.claude \
+      -v "$CURSOR_VOL":/home/lab/.cursor \
       -p "127.0.0.1:${port}:${port}" \
       -e LAB_CONTAINER=1 \
       -e LAB_INSTANCE="$INSTANCE" \
       ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
+      ${CURSOR_API_KEY:+-e CURSOR_API_KEY="$CURSOR_API_KEY"} \
       "$IMAGE" >/dev/null
   fi
   _running || docker start "$NAME" >/dev/null
@@ -195,11 +206,17 @@ cmd_up() {
   _legacy_notice
   _ensure_up
   _ensure_deps
+  local engine cmd label login
+  engine="$(_engine)"
+  case "$engine" in
+    cursor) cmd="cursor-agent"; label="Cursor CLI";  login="cursor-agent login" ;;
+    *)      cmd="claude";       label="Claude Code"; login="claude" ;;
+  esac
   echo
-  echo "Entering Claude Code in $NAME (instance '$INSTANCE'). If it asks you to sign in, run:  claude  (device login persists across this checkout's instances)."
+  echo "Entering $label (LAB_ENGINE=$engine) in $NAME (instance '$INSTANCE'). If it asks you to sign in, run:  $login  (login persists across this checkout's instances)."
   echo "Once in, say:  start the lab"
   echo
-  _dexec -it "$NAME" claude
+  _dexec -it "$NAME" "$cmd"
 }
 
 cmd_serve() { _use_instance "${1:-}"; _ensure_up; _ensure_deps; _dexec "$NAME" bin/serve start; }
@@ -212,9 +229,10 @@ cmd_status() {
   echo "container: $NAME  ($(_container_exists && (_running && echo running || echo stopped) || echo 'not created'))"
   echo "checkout:  $INSTANCE_PATH"
   echo "state:     $STATE_DIR"
+  echo "engine:    $(_engine)"
   echo "image:     $IMAGE ($(_image_exists && echo built || echo 'not built'))"
   echo "port:      127.0.0.1:$(_port)"
-  echo "volumes:   ${NM_VOL}, ${CLAUDE_VOL}  (shared across this checkout's instances)"
+  echo "volumes:   ${NM_VOL}, ${CLAUDE_VOL}, ${CURSOR_VOL}  (shared across this checkout's instances)"
 }
 
 cmd_stop() { _use_instance "${1:-}"; _have_docker; _container_exists && docker stop "$NAME" >/dev/null && echo "stopped $NAME" || echo "not running"; }
@@ -224,8 +242,8 @@ cmd_rm() {
   _have_docker
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   echo "removed container $NAME (state under $STATE_DIR is untouched)."
-  echo "the node_modules + claude volumes ($NM_VOL, $CLAUDE_VOL) are shared across this"
-  echo "checkout's instances and persist; drop them with 'docker volume rm' once no instances remain."
+  echo "the node_modules + claude + cursor volumes ($NM_VOL, $CLAUDE_VOL, $CURSOR_VOL) are shared"
+  echo "across this checkout's instances and persist; drop them with 'docker volume rm' once no instances remain."
 }
 
 cmd_ls() {

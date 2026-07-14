@@ -101,6 +101,7 @@ cmd_status() {
   echo "lab status"
   echo "  root:        $LAB_ROOT"
   [ "$LAB_STATE" = "$LAB_ROOT" ] || echo "  instance:    ${LAB_INSTANCE:-?}  (state: $LAB_STATE)"
+  echo "  engine:      ${LAB_ENGINE}"
   echo "  upstream:    ${REPO_SLUG:-<unset>}  (default branch: ${DEFAULT_BRANCH}; never a PR base)"
   echo "  working fork: ${WORK_SLUG:-<unset>}"
   echo "  lab account: ${LAB_GH_USER:-<unset>}   gh token: $([ -n "${LAB_GH_TOKEN:-}" ] && echo set || echo MISSING)"
@@ -108,7 +109,12 @@ cmd_status() {
   echo "  dash token:  $([ -n "${LAB_TOKEN:-}" ] && echo set || echo MISSING)"
   echo
   echo "  dependencies:"
-  for c in claude node yarn git gh cloudflared; do
+  local engine_bin
+  case "${LAB_ENGINE:-claude}" in
+    cursor) engine_bin=cursor-agent ;;
+    *)      engine_bin=claude ;;
+  esac
+  for c in "$engine_bin" node yarn git gh cloudflared; do
     if have "$c"; then printf '    %-12s %s\n' "$c" "$(command -v "$c")"; else printf '    %-12s (not found)\n' "$c"; fi
   done
   echo
