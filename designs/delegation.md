@@ -1,9 +1,9 @@
 # Delegation - the orchestrator never does substance
 
 The [director](../roles/director.md) is a dispatcher, not a worker. Every unit of substance
-(research, design, build, review, fix) goes to a fresh subagent via the Claude Code Agent tool,
-in its own isolated worktree. This is not a preference; it is what keeps the session small enough
-to survive `/clear` and cheap enough to run indefinitely.
+(research, design, build, review, fix) goes to a fresh subagent via `bin/dispatch`, in its own
+isolated worktree. This is not a preference; it is what keeps the session small enough to survive
+a fresh start and cheap enough to run indefinitely.
 
 ## What the orchestrator reads
 
@@ -28,21 +28,26 @@ Per job, each cycle:
 1. `bin/docket claim <id>` (lost-race prints `lost-race` and exits 1; skip it).
 2. `bin/wt prepare <id> --stage <stage>` creates `worktrees/<jobid>/` on branch
    `lab/<stage>/<jobid>` and prints the path.
-3. [assign](../skills/assign.md) via the Agent tool with the dispatch prompt (role brief +
-   COMMON + working dir + authorizations + verbatim job body + completion contract).
+3. [assign](../skills/assign.md): `bin/dispatch <id> --role <role>` composes the dispatch prompt
+   from disk (role brief + COMMON + working dir + authorizations + verbatim job body + completion
+   contract) and runs the engine selected by `LAB_ENGINE` (`claude`|`cursor`) headless in the
+   worktree. It blocks until the worker exits; its exit code is the worker outcome.
 4. On return, read the short `result`, then `bin/docket complete <id> --result <path>` (or
-   `abandon`), then `bin/wt teardown <id>` (the branch and commits persist; the worktree does
-   not).
+   `abandon` with a reason if dispatch returned nonzero), then `bin/wt teardown <id>` (the branch
+   and commits persist; the worktree does not).
 
 Teardown after EACH job. A leaked worktree is swept by `bin/wt reconcile` on a quiet cycle
 (see [ooda-loop](ooda-loop.md)).
 
 ## The dispatch prompt shape (verbatim)
 
+`bin/dispatch` assembles this from disk and hands it to the engine; the orchestrator never
+composes or reads it. The shape is identical under either engine.
+
 ```
 [ROLE BRIEF]   <verbatim roles/<role>.md>
 [COMMON]       <verbatim COMMON.md>
-[WORKING DIR]  lab/worktrees/<jobid>/  (detached branch lab/<stage>/<jobid>)
+[WORKING DIR]  worktrees/<jobid>/  (branch lab/<stage>/<jobid>)
 [AUTHORIZATIONS] <tokens from the job frontmatter, verbatim>
 [JOB]          <ENTIRE body of docket/claimed/<jobid>.md, verbatim>
 [COMPLETION]   Work only in the WORKING DIR. Commit your work. Write a `result`
