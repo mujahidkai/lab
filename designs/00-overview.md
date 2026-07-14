@@ -16,8 +16,9 @@ make the right behavior the path of least resistance.
 - The **whiteboard** is the human surface: post tasks, answer questions. The human touches
   nothing else.
 - The **observatory** shows the pipeline (kanban plus a live feed). Read-only.
-- **assign** hands one job to one fresh subagent (the Claude Code Agent tool) in its own
-  worktree. See [assign](../skills/assign.md).
+- **assign** hands one job to one fresh subagent via `bin/dispatch` in its own worktree; the
+  engine selected by `LAB_ENGINE` (`claude`|`cursor`) runs it headless. See
+  [assign](../skills/assign.md).
 
 Two postures, one session. DIRECTOR is autonomous and silent (runs cycles). COORDINATOR is used
 when a human is interacting through the whiteboard (triage, relay, human-gated merge). See
