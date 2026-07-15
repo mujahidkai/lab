@@ -1,8 +1,10 @@
 # Orientation - the lab inventory and how work flows
 
-The lab is a fleet of autonomous coding agents: one running Claude Code session (the orchestrator)
-dispatches fresh subagents into isolated worktrees. Read [CLAUDE.md](CLAUDE.md) first (it made this
-session the orchestrator), then [COMMON.md](COMMON.md) (the rules), then this file for the map.
+The lab is a fleet of autonomous coding agents: one running orchestrator session (Claude Code or
+Cursor, per `LAB_ENGINE`) dispatches fresh subagents into isolated worktrees via `bin/dispatch`.
+Read the orchestrator bootstrap first ([CLAUDE.md](CLAUDE.md) under Claude, [AGENTS.md](AGENTS.md)
+under Cursor - it made this session the orchestrator), then [COMMON.md](COMMON.md) (the rules),
+then this file for the map.
 
 ## Directory layout
 
@@ -21,7 +23,7 @@ lab/                 --- code root (LAB_ROOT): shared across all instances ---
   roles/           role briefs (one per role)
   skills/          reusable procedures (assign, docket, notebook, whiteboard, worktree, panel, lesson)
   designs/         approved design docs; technicians build against these
-  bin/             the control surface: docket notebook whiteboard wt lab serve github watch
+  bin/             the control surface: docket notebook whiteboard wt lab serve github watch dispatch loop
   lib/             shared shell helpers (common.sh splits code root from state root)
   apps/            api/ whiteboard/ observatory/ (Node API + two web apps, one SSE feed)
   labctl           Docker wrapper: one container per named instance
@@ -54,7 +56,7 @@ Briefs live in [roles/](roles/). A dispatch prepends the role brief + [COMMON.md
 
 | skill                              | used by            | what it does                                    |
 |------------------------------------|--------------------|-------------------------------------------------|
-| [assign](skills/assign.md)         | director/coordinator | hand a job to a fresh subagent in isolation (Agent tool) |
+| [assign](skills/assign.md)         | director/coordinator | hand a job to a fresh subagent in isolation (via bin/dispatch) |
 | [docket](skills/docket.md)         | director/coordinator | post, claim, and retire jobs on the task queue |
 | [notebook](skills/notebook.md)     | all roles          | append the log/message bus; read the recent tail |
 | [whiteboard](skills/whiteboard.md) | all roles          | raise ONE question; drain and resolve replies   |
@@ -111,7 +113,8 @@ the single `LAB_TOKEN` bearer.
   cross-instance overview (a status card per instance + a merged feed across every
   `instances/*/notebook`), reachable from any instance and exposing no secrets (repo/work/port/counts only).
 
-Standing watcher: `bin/watch` (background Bash task, surfaced via Monitor) appends ONE notebook
+Standing watcher: `bin/watch` runs as a background daemon (`bin/loop` ensures it; an interactive
+Claude session runs it as a background Bash task surfaced via Monitor) and appends ONE notebook
 `message` on terminal/actionable transitions (inbox reply arrived, CI passed/failed, new open job).
 
 ## One-screen flow

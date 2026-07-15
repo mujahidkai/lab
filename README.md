@@ -6,16 +6,16 @@ A fleet of autonomous coding agents that work a GitHub repo on their own, asking
 
 You post work and answer questions on the **whiteboard**. You watch progress on the **observatory**. Agents do the coding autonomously in between.
 
-One long-running Claude Code session is the **director**. It runs an OODA loop, dispatches each unit of work to a fresh subagent (via the Agent tool, in an isolated git worktree), and self-paces with ScheduleWakeup. It never does substance itself and never talks to you directly. The **coordinator** posture is the only one that talks to you: it triages your tasks, relays answers, and does the human-gated merge.
+One long-running orchestrator session is the **director**. It runs an OODA loop, dispatches each unit of work to a fresh subagent in an isolated git worktree (via `bin/dispatch`), and paces itself between cycles. The engine that drives it is Claude Code (`claude`) or Cursor CLI (`cursor-agent`), selected by `LAB_ENGINE`; `bin/loop` drives the cadence engine-neutrally (an interactive Claude session may instead self-pace with ScheduleWakeup). It never does substance itself and never talks to you directly. The **coordinator** posture is the only one that talks to you: it triages your tasks, relays answers, and does the human-gated merge.
 
 ```
    you                      apps (Node API + SSE)          the session
  ┌──────┐   post task     ┌──────────────────────┐      ┌───────────────┐
  │      │ ──────────────► │  whiteboard   /       │ ───► │   director    │
  │ human│   answer Q      │  (post + answer)      │      │  OODA loop    │
- │      │ ◄────────────── │                       │      │  ├ Agent tool │──► researcher
+ │      │ ◄────────────── │                       │      │  ├ dispatch   │──► researcher
  └──────┘                 │  observatory /observ. │ ◄─── │  ├ subagents  │──► theorist
-     ▲                    │  (kanban + feed)      │      │  └ ScheduleWk │──► technician
+     ▲                    │  (kanban + feed)      │      │  └ bin/loop   │──► technician
      │  review + approve  └──────────────────────┘      └───────┬───────┘   referee / debugger
      │       PRs                                                │
      └──────────────────────  GitHub  ◄──────────────────────── │ draft PRs, notebook, worktrees
@@ -26,7 +26,7 @@ You interact through the two apps and GitHub. You do **not** drive the lab CLI. 
 
 ## Requirements
 
-- **Claude Code** (`claude`) - the session that runs everything.
+- **An agent CLI** - Claude Code (`claude`) or Cursor CLI (`cursor-agent`), selected by `LAB_ENGINE` - the engine that drives the orchestrator and its workers.
 - **Node.js >= 18** - the API and both apps.
 - **Yarn 4** - via Corepack (shipped with Node). If `yarn` is missing, run `corepack enable`.
 - **git >= 2.5** - worktrees (`git worktree`) are load-bearing.
@@ -82,11 +82,10 @@ bin/serve start
 
 Builds the workspace, then runs the Node API plus the whiteboard and observatory apps. With `TUNNEL=cloudflared` in `config.env` it also starts a Cloudflare Tunnel, prints the public HTTPS URL, and writes it to `.lab/tunnel-url`.
 
-Then open a Claude Code session in `lab/` and say:
+Then start the orchestrator. Two ways, same loop:
 
-> start the lab
-
-`CLAUDE.md` is auto-loaded and makes that session the director. On boot it runs `bin/serve start` (idempotent), starts the standing watcher `bin/watch`, runs `bin/wt reconcile`, and begins the loop.
+- **Engine-neutral driver (Claude or Cursor):** run `bin/loop`. It ensures the standing watcher `bin/watch` is running, then drives one headless orchestrator cycle at a time with the engine selected by `LAB_ENGINE`, pacing itself between cycles (short when active, long when idle). Each cycle is born fresh and re-anchors from the notebook.
+- **Interactive Claude session:** open Claude Code in `lab/` and say **start the lab**. `CLAUDE.md` is auto-loaded and makes that session the director; on boot it runs `bin/serve start` (idempotent), starts `bin/watch`, runs `bin/wt reconcile`, begins the loop, and self-paces with ScheduleWakeup.
 
 Stop the apps with `bin/serve stop`.
 
@@ -141,7 +140,7 @@ Notes:
 - **Docket.** [`docket/`](docket/) is the task queue, one markdown file per job, moving between `open/ claimed/ blocked/ done/ abandoned/`. Frontmatter carries the verb, stage, eligible roles, and authorizations. The body is the verbatim task.
 - **Notebook.** [`notebook/`](notebook/) is an append-only log and message bus, its own git repo (each append is a commit), **one per instance**. It is that instance's **only durable memory**. The loop survives `/clear` because everything lives here, not in context. There is no shared journal across instances; the observatory's "All repos" view is a read-only human overview, not the agents' memory.
 - **Worktrees.** Each job runs in `worktrees/<jobid>/` on branch `lab/<stage>/<jobid>`, isolated from every other job. Torn down on return; the branch and commits persist.
-- **The session.** The director reads only job frontmatter and short results, never job bodies or diffs. It `bin/docket claim`s a ready job, `bin/wt prepare`s a worktree, and dispatches a fresh subagent through the **Agent tool** with the role brief, COMMON, authorizations, and the job body. It logs a `tick` and calls **ScheduleWakeup** for the next cycle. Delay is short when active, long when idle. Never exactly 300.
+- **The session.** The director reads only job frontmatter and short results, never job bodies or diffs. It `bin/docket claim`s a ready job, `bin/wt prepare`s a worktree, and dispatches a fresh subagent via **`bin/dispatch`**, which composes the role brief, COMMON, authorizations, and the job body from disk and runs the engine (`LAB_ENGINE`) headless in the worktree. It logs a `tick`, and the cadence driver **`bin/loop`** paces the next cycle (an interactive Claude session may instead self-pace with **ScheduleWakeup**). Delay is short when active, long when idle. Never exactly 300.
 
 ## Safety
 
@@ -166,7 +165,7 @@ Notes:
 
 ```
 # code root (shared across instances)
-bin/          agent + setup CLIs (docket, notebook, whiteboard, wt, lab, serve, github, watch)
+bin/          agent + setup CLIs (docket, notebook, whiteboard, wt, lab, serve, github, watch, dispatch, loop)
 apps/         api + whiteboard + observatory (Node, SSE)
 roles/        one brief per role
 skills/       reusable procedures

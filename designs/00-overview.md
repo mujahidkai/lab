@@ -1,10 +1,11 @@
 # Overview - how the lab thinks
 
-The lab is a fleet of autonomous coding agents. ONE running Claude Code session is the
-orchestrator (the [director](../roles/director.md)). It never writes code itself. It reads a
-tiny amount of state, hands each unit of work to a fresh subagent in an isolated worktree, and
-paces itself with ScheduleWakeup. The markdown files in this repo ARE the control surface: they
-make the right behavior the path of least resistance.
+The lab is a fleet of autonomous coding agents. ONE running orchestrator session (the
+[director](../roles/director.md), driven by Claude Code or Cursor per `LAB_ENGINE`) never writes
+code itself. It reads a tiny amount of state, hands each unit of work to a fresh subagent in an
+isolated worktree via `bin/dispatch`, and paces via a cadence driver (`bin/loop`, or
+`ScheduleWakeup` in an interactive Claude session). The markdown files in this repo ARE the
+control surface: they make the right behavior the path of least resistance.
 
 ## Mental model
 
