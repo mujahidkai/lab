@@ -1,10 +1,12 @@
 # Overview - how the lab thinks
 
-The lab is a fleet of autonomous coding agents. ONE running Claude Code session is the
-orchestrator (the [director](../roles/director.md)). It never writes code itself. It reads a
-tiny amount of state, hands each unit of work to a fresh subagent in an isolated worktree, and
-paces itself with ScheduleWakeup. The markdown files in this repo ARE the control surface: they
-make the right behavior the path of least resistance.
+The lab is a fleet of autonomous coding agents. ONE running interactive session is the
+orchestrator (the [director](../roles/director.md)) - Claude Code by default, or the Cursor CLI
+when `LAB_ENGINE=cursor`. It never writes code itself. It reads a tiny amount of state, hands each
+unit of work to a fresh subagent in an isolated worktree, and paces itself via its engine's cadence
+driver (Claude: the in-session ScheduleWakeup; Cursor: the `bin/pace` terminal nudge). The markdown
+files in this repo ARE the control surface: they make the right behavior the path of least
+resistance.
 
 ## Mental model
 
@@ -16,9 +18,9 @@ make the right behavior the path of least resistance.
 - The **whiteboard** is the human surface: post tasks, answer questions. The human touches
   nothing else.
 - The **observatory** shows the pipeline (kanban plus a live feed). Read-only.
-- **assign** hands one job to one fresh subagent via `bin/dispatch` in its own worktree; the
-  engine selected by `LAB_ENGINE` (`claude`|`cursor`) runs it headless. See
-  [assign](../skills/assign.md).
+- **assign** composes the dispatch prompt with `bin/dispatch` and hands it to the engine's
+  in-session subagent tool (Claude: the Agent tool; Cursor: the Task tool), which runs a fresh
+  foreground subagent in its own worktree. No headless run. See [assign](../skills/assign.md).
 
 Two postures, one session. DIRECTOR is autonomous and silent (runs cycles). COORDINATOR is used
 when a human is interacting through the whiteboard (triage, relay, human-gated merge). See
@@ -52,8 +54,8 @@ Roles: [director](../roles/director.md) · [coordinator](../roles/coordinator.md
   interrupted ONLY by a whiteboard question or a `result` with `status:error`. See
   [asking-humans](asking-humans.md).
 - **Delegate every unit of substance.** The orchestrator reads only job frontmatter and short
-  results. It never reads job bodies or diffs and never writes code. See
-  [delegation](delegation.md).
+  results. It never parses a job body (it forwards it to the subagent tool as an opaque payload),
+  never reads diffs, and never writes code. See [delegation](delegation.md).
 - **The notebook is the only memory.** State lives on disk (docket, notebook, worktrees), never
   in the session's head. Any cycle can start cold from `bin/notebook tail` and be correct.
 

@@ -1,9 +1,11 @@
 # Delegation - the orchestrator never does substance
 
 The [director](../roles/director.md) is a dispatcher, not a worker. Every unit of substance
-(research, design, build, review, fix) goes to a fresh subagent via `bin/dispatch`, in its own
-isolated worktree. This is not a preference; it is what keeps the session small enough to survive
-a fresh start and cheap enough to run indefinitely.
+(research, design, build, review, fix) goes to a fresh subagent in its own isolated worktree:
+`bin/dispatch` composes the prompt from disk and the orchestrator hands it to the engine's
+in-session subagent tool (Claude → the Agent tool; Cursor → the Task tool). This is not a
+preference; it is what keeps the session small enough to survive a fresh start and cheap enough to
+run indefinitely.
 
 ## What the orchestrator reads
 
@@ -12,10 +14,14 @@ a fresh start and cheap enough to run indefinitely.
 - **Short results**: the `result` notebook entry a subagent writes on return, plus its closing
   `message` lesson. (`bin/notebook tail`, `bin/notebook read`.)
 
-## What the orchestrator NEVER reads or does
+## What the orchestrator NEVER parses or does
 
-- NEVER the job **body** (the verbatim task). It is forwarded to the subagent untouched, never
-  parsed by the director.
+- The job **body** (the verbatim task): the orchestrator never parses, summarizes, or acts on it.
+  `bin/dispatch` assembles it from disk and the orchestrator forwards it to the subagent tool as an
+  OPAQUE payload. Honest trade-off (see "Why context stays small" below): under in-session dispatch
+  the composed body DOES pass through the orchestrator's context as that opaque copy — the old
+  headless-only property "the body never enters the orchestrator context" is intentionally not
+  pursued here.
 - NEVER a **diff**, file contents, PR contents, or web content. Those belong to the subagent and
   the [referee](../roles/referee.md).
 - NEVER writes code, edits files in a worktree, or runs a build. If a step needs substance, it is
@@ -28,21 +34,23 @@ Per job, each cycle:
 1. `bin/docket claim <id>` (lost-race prints `lost-race` and exits 1; skip it).
 2. `bin/wt prepare <id> --stage <stage>` creates `worktrees/<jobid>/` on branch
    `lab/<stage>/<jobid>` and prints the path.
-3. [assign](../skills/assign.md): `bin/dispatch <id> --role <role>` composes the dispatch prompt
-   from disk (role brief + COMMON + working dir + authorizations + verbatim job body + completion
-   contract) and runs the engine selected by `LAB_ENGINE` (`claude`|`cursor`) headless in the
-   worktree. It blocks until the worker exits; its exit code is the worker outcome.
+3. [assign](../skills/assign.md): `bin/dispatch <id> --role <role>` composes and PRINTS the dispatch
+   prompt from disk (role brief + COMMON + working dir + authorizations + verbatim job body +
+   completion contract); the orchestrator hands it to the engine's in-session subagent tool (Agent
+   tool | Task tool), which runs a fresh foreground worker in the worktree and blocks until it
+   returns its final message. No headless engine run.
 4. On return, read the short `result`, then `bin/docket complete <id> --result <path>` (or
-   `abandon` with a reason if dispatch returned nonzero), then `bin/wt teardown <id>` (the branch
-   and commits persist; the worktree does not).
+   `abandon` with a reason if the worker returned no result / an error), then `bin/wt teardown <id>`
+   (the branch and commits persist; the worktree does not).
 
 Teardown after EACH job. A leaked worktree is swept by `bin/wt reconcile` on a quiet cycle
 (see [ooda-loop](ooda-loop.md)).
 
 ## The dispatch prompt shape (verbatim)
 
-`bin/dispatch` assembles this from disk and hands it to the engine; the orchestrator never
-composes or reads it. The shape is identical under either engine.
+`bin/dispatch` assembles this from disk and PRINTS it; the orchestrator forwards it to the subagent
+tool as an opaque payload — it does not compose it by hand or parse it. The shape is identical
+under either engine.
 
 ```
 [ROLE BRIEF]   <verbatim roles/<role>.md>
@@ -61,10 +69,12 @@ composes or reads it. The shape is identical under either engine.
 
 ## Why context stays small
 
-- The director's window holds frontmatter and one-line results, never code. A hundred jobs cost
-  roughly the same context as one.
+- The director's window holds frontmatter, one-line results, and — for each in-flight dispatch —
+  the opaque composed prompt it copies to the subagent tool. Never a diff, never code, never the
+  accumulated history. So a hundred SEQUENTIAL jobs cost roughly the same as one: each composed
+  prompt is transient, and the durable record is the short result on disk.
 - Each subagent starts fresh: it loads its role brief, [COMMON](../COMMON.md), and the job body,
   and nothing of prior jobs. No cross-contamination.
 - Because all durable state is on disk (docket, notebook, worktrees), the director can be cleared
-  and rebuilt from `bin/notebook tail` mid-flight and lose nothing. See the notebook principle in
-  [00-overview](00-overview.md).
+  and rebuilt from `bin/notebook tail` mid-flight and lose nothing — dropping even those transient
+  in-context payloads. See the notebook principle in [00-overview](00-overview.md).

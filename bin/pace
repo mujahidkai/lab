@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# bin/pace — Cursor-only cadence driver: host the LIVE interactive cursor-agent
+# in a tmux session and nudge it to run the next OODA cycle on the delay the
+# session itself computed. This REPLACES the blocked headless bin/loop. Under
+# Claude Code (LAB_ENGINE=claude) there is NO external driver — pacing is the
+# in-session ScheduleWakeup, so bin/pace is neither needed nor used.
+#
+#   pace [start]          host cursor-agent in tmux (if absent) and run the
+#                         pacer daemon in the background (pid/log in .lab/,
+#                         bin/serve style)
+#   pace next <seconds>   record the delay for the NEXT cycle (the session calls
+#                         this at Schedule-next, in place of ScheduleWakeup, then
+#                         ends its turn); writes the delay baton atomically
+#   pace wake             drop the wake-now sentinel so the daemon cuts the
+#                         current sleep short (bin/watch or an operator may call
+#                         this to shorten the next Cursor delay, mirroring how
+#                         Monitor shortens Claude's)
+#   pace --once           send exactly ONE nudge into the live session, then exit
+#                         (for tests / a manual kick)
+#   pace stop             stop the pacer daemon and the hosted tmux session
+#   pace status           report daemon + session + baton state
+#   pace --dry-run        print what start WOULD do (no tmux, no cursor-agent, no
+#                         send-keys); safe to run anywhere
+#   pace --help           this usage
+#
+# ---- Pinned nudge / delay channel (per the design-review note) --------------
+# The session-readiness guard and the delivery channel are PINNED here so a
+# nudge is never sent mid-cycle (the cycle-overrun keystroke race):
+#
+#   PACE_SESSION   tmux session hosting the interactive cursor-agent
+#   PACE_NEXT      the delay BATON: the session writes the integer seconds for
+#                  the next cycle here when it ENDS its turn. Its PRESENCE is the
+#                  readiness signal — the session only writes it at end-of-turn,
+#                  so if it exists the session is idle and safe to nudge. The
+#                  daemon consumes it right after sending, so it can never nudge
+#                  twice into one running cycle.
+#   PACE_WAKE      wake-now sentinel: if present, the daemon ends the current
+#                  sleep early and removes it.
+#   PACE_NUDGE     the exact line typed into the session
+#   PACE_SUBMIT    the key that submits the line (Enter by default). The literal
+#                  text is sent with `send-keys -l`, then the submit key on its
+#                  own, so bracketed-paste wrapping cannot swallow the newline.
+#                  If tmux send-keys proves unreliable for the Cursor TUI, retarget
+#                  Cursor's documented input path here (design edge case).
+#
+# NB: no stdin prompts. Ever. Daemon-safe: set -u, no -e (a transient nonzero,
+# e.g. `tmux has-session` on a dead session, must not kill the loop).
+
+set -uo pipefail
+# shellcheck source=../lib/common.sh
+. "$(dirname "$0")/../lib/common.sh"
+
+SELF="$LAB_ROOT/bin/pace"
+
+PACE_PID="$DOTLAB/pace.pid"
+PACE_LOG="$DOTLAB/pace.log"
+PACE_NEXT="$DOTLAB/pace-next"
+PACE_WAKE="$DOTLAB/pace-wake"
+
+# Pinned channel constants (overridable via env for tuning; defaults are the pin).
+PACE_SESSION="${PACE_SESSION:-lab-pace${LAB_INSTANCE:+-$LAB_INSTANCE}}"
+PACE_NUDGE="${PACE_NUDGE:-run the next OODA cycle}"
+PACE_SUBMIT="${PACE_SUBMIT:-Enter}"
+POLL="${PACE_POLL:-5}"   # readiness/sleep poll granularity, seconds
+
+usage() { echo "usage: pace [start] | next <seconds> | wake | --once | stop | status | --dry-run | --help" >&2; exit 2; }
+
+cmd_help() {
+  cat <<'EOF'
+pace — Cursor-only cadence driver (REPLACES the blocked headless bin/loop).
+Hosts the LIVE interactive cursor-agent in tmux and nudges it to run the next
+OODA cycle on the delay the SESSION computed. Under LAB_ENGINE=claude there is
+no external driver — pacing is the in-session ScheduleWakeup — so pace is unused.
+
+  pace [start]          host cursor-agent in tmux (if absent) and run the pacer
+                        daemon in the background (pid/log in .lab/)
+  pace next <seconds>   record the delay for the NEXT cycle (the session calls
+                        this at Schedule-next instead of ScheduleWakeup, then
+                        ends its turn); writes the delay baton atomically
+  pace wake             drop the wake-now sentinel so the daemon cuts the current
+                        sleep short (bin/watch or an operator may call this)
+  pace --once           send exactly ONE nudge into the live session, then exit
+  pace stop             stop the pacer daemon and the hosted tmux session
+  pace status           report daemon + session + baton state
+  pace --dry-run        print what start WOULD do (no tmux/engine/keys); safe
+  pace --help           this help
+
+Readiness guard: pace nudges only when the delay baton is present. The session
+writes the baton ONLY at end-of-turn, so its presence means the session is idle;
+pace consumes it right after sending, so it never nudges twice into one cycle
+(no cycle-overrun keystroke race).
+EOF
+}
+
+_log() { printf '%s pace: %s\n' "$(ts_iso)" "$*"; }
+
+# Cursor is the only engine with an external pacer; Claude self-paces in-session.
+# Guard called DIRECTLY (never in $(...)) so die's exit propagates to the caller.
+CURSOR_BIN="cursor-agent"   # interactive; NEVER `-p`
+_require_cursor() {
+  case "${LAB_ENGINE:-claude}" in
+    cursor) return 0 ;;
+    claude) die "pace: LAB_ENGINE=claude paces itself with the in-session ScheduleWakeup; bin/pace is the Cursor driver (set LAB_ENGINE=cursor to use it)" ;;
+    *) die "pace: unknown LAB_ENGINE '${LAB_ENGINE:-}' (want claude|cursor)" ;;
+  esac
+}
+
+_session_live() { have tmux && tmux has-session -t "$PACE_SESSION" 2>/dev/null; }
+
+_daemon_pid() { [ -f "$PACE_PID" ] && cat "$PACE_PID" 2>/dev/null; }
+_daemon_live() { local p; p="$(_daemon_pid)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+
+# Read + validate the recorded delay. Missing/garbage -> a safe idle default.
+# Never returns exactly 300 (the reserved sentinel; see ooda-loop.md).
+_read_delay() {
+  local d=""
+  [ -f "$PACE_NEXT" ] && d="$(tr -cd '0-9' < "$PACE_NEXT" 2>/dev/null)"
+  if [ -z "$d" ] || [ "$d" -le 0 ] 2>/dev/null; then
+    d="${IDLE_MIN:-1800}"
+    _log "no valid delay baton at $PACE_NEXT; defaulting to ${d}s"
+  fi
+  [ "$d" = 300 ] && d=301
+  printf '%s' "$d"
+}
+
+# Send ONE nudge into the live session. Pinned channel: literal text, then the
+# submit key on its own line. Returns nonzero if the session is not live.
+_send_nudge() {
+  if ! _session_live; then
+    _log "no live tmux session '$PACE_SESSION'; not sending (labctl or a quiet cycle restarts it)"
+    return 1
+  fi
+  tmux send-keys -t "$PACE_SESSION" -l "$PACE_NUDGE"
+  tmux send-keys -t "$PACE_SESSION" "$PACE_SUBMIT"
+  _log "nudged '$PACE_SESSION': $PACE_NUDGE"
+}
+
+# Interruptible sleep: wake early if the wake-now sentinel appears.
+_sleep_or_wake() {
+  local secs=$1 waited=0
+  while [ "$waited" -lt "$secs" ]; do
+    if [ -e "$PACE_WAKE" ]; then
+      rm -f "$PACE_WAKE"
+      _log "wake-now sentinel seen; cutting delay short"
+      return 0
+    fi
+    sleep "$POLL"
+    waited=$((waited + POLL))
+  done
+}
+
+# The daemon loop (internal; started in the background by cmd_start via `__run`).
+# The readiness handshake IS the loop's shape:
+#   wait for the delay baton (session ended its turn) -> sleep it (honoring
+#   wake-now) -> re-check the session is live AND still idle -> nudge -> consume
+#   the baton. The session self-starts its FIRST cycle on boot and writes the
+#   first baton; pace paces every cycle after that.
+cmd_run() {
+  trap '_log "stopping (signal)"; exit 0' INT TERM
+  _log "daemon up (session=$PACE_SESSION, baton=$PACE_NEXT, wake=$PACE_WAKE)"
+  while :; do
+    # Readiness guard: block until the session records a delay (end-of-turn).
+    if [ ! -f "$PACE_NEXT" ]; then sleep "$POLL"; continue; fi
+    local delay; delay="$(_read_delay)"
+    _log "next cycle in ${delay}s"
+    _sleep_or_wake "$delay"
+    # Re-verify readiness: the baton must still be present (nothing else nudges
+    # the session, so it cannot have self-started a new turn) and the session
+    # must be live before we type into it.
+    if [ ! -f "$PACE_NEXT" ]; then _log "baton vanished mid-wait; re-syncing"; continue; fi
+    if _send_nudge; then
+      rm -f "$PACE_NEXT"   # consume: never nudge twice into one running cycle
+    else
+      sleep "$POLL"        # session down; wait for it to come back
+    fi
+  done
+}
+
+cmd_start() {
+  _require_cursor   # dies (in-parent) unless LAB_ENGINE=cursor
+  have tmux || die "pace: tmux not found (the pacer hosts the interactive session in tmux)"
+  have "$CURSOR_BIN" || die "pace: engine binary '$CURSOR_BIN' not found (LAB_ENGINE=${LAB_ENGINE:-})"
+  mkdir -p "$DOTLAB"
+
+  if _session_live; then
+    echo "pace: tmux session '$PACE_SESSION' already hosting the engine"
+  else
+    echo "pace: starting tmux session '$PACE_SESSION' hosting '$CURSOR_BIN' (cwd $LAB_ROOT) ..."
+    # Detached interactive session; inherit this instance's state env; the human
+    # may `tmux attach -t $PACE_SESSION` to watch/interact with the same session.
+    tmux new-session -d -s "$PACE_SESSION" -c "$LAB_ROOT" \
+      bash -lc "LAB_STATE='$LAB_STATE' LAB_INSTANCE='${LAB_INSTANCE:-}' exec $CURSOR_BIN" \
+      || die "pace: failed to start tmux session '$PACE_SESSION'"
+    echo "  attach with: tmux attach -t $PACE_SESSION"
+  fi
+
+  if _daemon_live; then
+    echo "pace: daemon already running (pid $(_daemon_pid))"
+    return 0
+  fi
+  nohup "$SELF" __run >>"$PACE_LOG" 2>&1 & echo $! > "$PACE_PID"
+  sleep 1
+  _daemon_live || { echo "pace: daemon failed to start; see $PACE_LOG" >&2; return 1; }
+  echo "pace: daemon pid $(_daemon_pid)  log $PACE_LOG"
+  echo "  the session self-starts its first cycle on boot; pace paces every cycle after."
+}
+
+cmd_next() {
+  local secs="${1:-}"
+  case "$secs" in ''|*[!0-9]*) die "pace: 'next' needs a positive integer (seconds); got '${secs:-}'" ;; esac
+  [ "$secs" -gt 0 ] || die "pace: 'next' needs a positive number of seconds"
+  mkdir -p "$DOTLAB"
+  # Atomic write so the daemon never reads a half-written baton.
+  printf '%s\n' "$secs" > "$PACE_NEXT.tmp" && mv -f "$PACE_NEXT.tmp" "$PACE_NEXT"
+  echo "pace: recorded next-cycle delay ${secs}s ($PACE_NEXT)"
+}
+
+cmd_wake() {
+  mkdir -p "$DOTLAB"; : > "$PACE_WAKE"
+  echo "pace: wake-now sentinel dropped ($PACE_WAKE)"
+}
+
+cmd_once() {
+  _require_cursor   # dies (in-parent) unless LAB_ENGINE=cursor
+  have tmux || die "pace: tmux not found"
+  _send_nudge || die "pace: could not nudge (no live session '$PACE_SESSION'; start it with 'bin/pace' first)"
+}
+
+cmd_stop() {
+  local stopped=0
+  if _daemon_live; then kill "$(_daemon_pid)" 2>/dev/null && stopped=1; fi
+  rm -f "$PACE_PID"
+  if _session_live; then tmux kill-session -t "$PACE_SESSION" 2>/dev/null && stopped=1; fi
+  echo "$([ "$stopped" = 1 ] && echo 'pace stopped' || echo 'pace was not running')"
+}
+
+cmd_status() {
+  echo "pace status"
+  echo "  engine:   ${LAB_ENGINE:-claude}$([ "${LAB_ENGINE:-claude}" = claude ] && echo '  (Claude paces via ScheduleWakeup; bin/pace not used)')"
+  echo "  session:  $PACE_SESSION $(_session_live && echo '(live)' || echo '(absent)')"
+  echo "  daemon:   $(_daemon_live && echo "running (pid $(_daemon_pid))" || echo 'stopped')"
+  if [ -f "$PACE_NEXT" ]; then echo "  baton:    ${PACE_NEXT} -> $(tr -cd '0-9' < "$PACE_NEXT")s"; else echo "  baton:    none (session mid-cycle or not yet booted)"; fi
+  [ -e "$PACE_WAKE" ] && echo "  wake:     sentinel PRESENT (next sleep is cut short)"
+  echo "  nudge:    '$PACE_NUDGE'  submit=$PACE_SUBMIT"
+}
+
+cmd_dryrun() {
+  echo "pace --dry-run (no tmux, no engine, no keys sent)"
+  echo "  engine:      ${LAB_ENGINE:-claude}"
+  if [ "${LAB_ENGINE:-claude}" = claude ]; then
+    echo "  NOTE: LAB_ENGINE=claude paces via the in-session ScheduleWakeup; bin/pace is the Cursor driver and would refuse to start."
+  fi
+  echo "  would host:  cursor-agent (interactive, NO -p) in tmux session '$PACE_SESSION' (cwd $LAB_ROOT)"
+  echo "  delay baton: $PACE_NEXT $( [ -f "$PACE_NEXT" ] && echo "(present -> would sleep $(_read_delay)s)" || echo '(absent -> would wait for the session to record one)')"
+  echo "  wake sentinel: $PACE_WAKE $( [ -e "$PACE_WAKE" ] && echo '(present)' || echo '(absent)')"
+  echo "  would nudge: send-keys -l '$PACE_NUDGE' then '$PACE_SUBMIT'"
+  echo "  tmux found:  $(have tmux && echo yes || echo no)    cursor-agent found: $(have cursor-agent && echo yes || echo no)"
+}
+
+[ $# -gt 0 ] || { cmd_start; exit $?; }
+sub=$1; shift
+case "$sub" in
+  start)     cmd_start "$@" ;;
+  __run)     cmd_run "$@" ;;        # internal: the backgrounded daemon loop
+  next)      cmd_next "$@" ;;
+  wake)      cmd_wake "$@" ;;
+  --once)    cmd_once "$@" ;;
+  stop)      cmd_stop "$@" ;;
+  status)    cmd_status "$@" ;;
+  --dry-run) cmd_dryrun "$@" ;;
+  --help|-h) cmd_help ;;
+  *) usage ;;
+esac
